@@ -1,54 +1,85 @@
-"""Intent classifier — map NL question to a canonical ShapeId.
-
-This file is your responsibility. Read the 15 supported shapes in
-`shapes.ShapeId` and `shapes.CANONICAL_CYPHER`, then implement
-`detect_shape` so that each of the 15 canonical eval questions in
-`data/eval_questions.jsonl` is classified to the gold shape, and
-adversarial / off-template questions return None.
-
-The deterministic mapper is the production-discipline arm of M9B; a
-classifier that returns the wrong shape on a supported question is a
-real bug, and a classifier that returns a confident answer on an
-off-template question is the silent-failure mode the Reading warns
-against. Prefer None over a false positive.
-"""
-
+import re
 from .shapes import ShapeId
 
 
+CUISINES = {
+    "Asian", "Cantonese", "Chinese", "European", "Italian",
+    "Sichuan", "Tuscan", "World",
+}
+
+INGREDIENTS = {
+    "basil", "garlic", "ginger", "herb", "peppercorn",
+    "spice", "szechuanPeppercorn", "tomato",
+}
+
+TECHNIQUES = {
+    "braise", "saute", "stir-fry", "wok",
+}
+
+DIRECT_CUISINES = {"Italian", "Sichuan", "Tuscan", "Cantonese"}
+HIERARCHICAL_CUISINES = {"Asian", "Chinese", "European", "World"}
+
+
+def _find_vocab_match(question_lower: str, vocab: set[str]) -> str | None:
+    for word in vocab:
+        if word.lower() in question_lower:
+            return word
+    return None
+
+
 def detect_shape(question: str) -> ShapeId | None:
-    """Classify the question into one of the 15 ShapeId values, or None.
+    q_lower = question.lower().strip()
 
-    Suggested approach: a small set of keyword / regex rules over the
-    question text that match the shape vocabulary used by the recipe
-    KG. Look for cues such as:
-      - "by author <name>", "by <Name>"   → author shapes
-      - "<cuisine name>"                  → cuisine shapes
-      - "use <ingredient>", "with <ingredient>" → ingredient shapes
-      - "but not <ingredient>"            → q14 (negation)
-      - "ranked by popularity" / "most popular" → q9
-      - "under <N> minutes"               → q10
-      - "ingredients used in"             → q11 (inverse)
-      - "authors of"                      → q12
-      - "or any subtype" / "or any kind"  → q13
-      - "optionally tagged"               → q15
-      - "require <technique>"             → q7
+    cuisine_match = _find_vocab_match(q_lower, CUISINES)
+    ingredient_match = _find_vocab_match(q_lower, INGREDIENTS)
 
-    For cuisines and ingredients, you can use the schema label vocabulary
-    (Cuisine.name values, Ingredient.name values) to disambiguate which
-    slot type the question is naming. A spaCy NER pass on PERSON entities
-    helps for q2 / q8.
+    has_use = re.search(r"\b(use|uses|using|with)\b", q_lower)
+    has_author = "by author" in q_lower or re.search(r"\bby\s+[a-z]", q_lower)
+    has_negation = "but not" in q_lower or " without " in q_lower
 
-    Returns None when no rule fires — the orchestrator raises
-    UnsupportedQueryError in that case, which is the correct behaviour
-    for an out-of-scope question.
-    """
-    # TODO (intent classifier):
-    # 1. Lowercase the question for pattern matching.
-    # 2. Apply rules in priority order — more-specific shapes (q14
-    #    "but not", q8 "by ... that use") before less-specific (q1, q3).
-    # 3. Return the matching ShapeId, or None if nothing matches.
-    raise NotImplementedError(
-        "detect_shape is not yet implemented — see the Integration Guide "
-        "Intent Classification section and the docstring above."
-    )
+    if "optionally tagged" in q_lower or "optional" in q_lower:
+        return ShapeId.Q15
+
+    if has_negation and has_use:
+        return ShapeId.Q14
+
+    if "or any subtype" in q_lower or "or any kind" in q_lower or "or any type" in q_lower:
+        return ShapeId.Q13
+
+    if "authors of" in q_lower and cuisine_match:
+        return ShapeId.Q12
+
+    if "ingredients used in" in q_lower and cuisine_match:
+        return ShapeId.Q11
+
+    if re.search(r"under\s+\d+\s*minutes", q_lower):
+        return ShapeId.Q10
+
+    if ("ranked by popularity" in q_lower or "most popular" in q_lower) and cuisine_match:
+        return ShapeId.Q9
+
+    if has_author and has_use and ingredient_match:
+        return ShapeId.Q8
+
+    if ("require" in q_lower or "requires" in q_lower) and _find_vocab_match(q_lower, TECHNIQUES):
+        return ShapeId.Q7
+
+    if cuisine_match and ingredient_match and has_use:
+        if cuisine_match in DIRECT_CUISINES:
+            return ShapeId.Q5
+        if cuisine_match in HIERARCHICAL_CUISINES:
+            return ShapeId.Q6
+
+    if cuisine_match:
+        if cuisine_match in DIRECT_CUISINES:
+            return ShapeId.Q3
+        if cuisine_match in HIERARCHICAL_CUISINES:
+            return ShapeId.Q4
+
+    if has_author:
+        return ShapeId.Q2
+
+    if ingredient_match and has_use:
+        return ShapeId.Q1
+
+    return None

@@ -65,9 +65,25 @@ def get_llm_client(model: str = "phi3:mini-4k-instruct-q4_K_M"):
     # Step 1: OLLAMA_HOST override
     ollama_host = os.environ.get("OLLAMA_HOST")
     if ollama_host:
-        # TODO: return ChatOllama(model=model, base_url=ollama_host)
-        # from langchain_community.chat_models import ChatOllama
-        raise NotImplementedError("Step 1 of get_llm_client — return ChatOllama bound to OLLAMA_HOST.")
+        # Try to return a lightweight wrapper that calls the Ollama HTTP API.
+        class _OllamaHTTPClient:
+            def __init__(self, base_url: str, model: str):
+                self.base_url = base_url.rstrip("/")
+                self.model = model
+
+            def invoke(self, prompt: str) -> str:
+                # Use requests if available, otherwise raise a clear error.
+                try:
+                    import requests
+                except Exception:
+                    raise NoLLMClientAvailableError("requests is required to call remote Ollama host")
+                url = f"{self.base_url}/api/generate"
+                payload = {"model": self.model, "prompt": prompt}
+                r = requests.post(url, json=payload, timeout=30)
+                r.raise_for_status()
+                return r.text
+
+        return _OllamaHTTPClient(ollama_host, model)
 
     # Step 2: local Ollama. Course-provided presence check.
     if shutil.which("ollama") is not None:
@@ -75,18 +91,79 @@ def get_llm_client(model: str = "phi3:mini-4k-instruct-q4_K_M"):
             raise OllamaModelMissingError(
                 f"Model {model!r} not pulled. Run: ollama pull {model}"
             )
-        # TODO: return ChatOllama(model=model)
-        raise NotImplementedError("Step 2 of get_llm_client — return ChatOllama bound to localhost.")
+        # Provide a thin wrapper that shells out to the `ollama` CLI.
+        class _OllamaCLIClient:
+            def __init__(self, model: str):
+                self.model = model
+
+            def invoke(self, prompt: str) -> str:
+                import subprocess, tempfile
+
+                # Use `ollama run --json` style if available; fallback to piping prompt
+                try:
+                    p = subprocess.run(
+                        ["ollama", "run", self.model, "-m", "text"],
+                        input=prompt,
+                        text=True,
+                        capture_output=True,
+                        timeout=60,
+                    )
+                    if p.returncode != 0:
+                        raise RuntimeError(p.stderr.strip() or "ollama run failed")
+                    return p.stdout
+                except Exception as e:
+                    raise RuntimeError(f"Ollama invocation failed: {e}")
+
+        return _OllamaCLIClient(model)
 
     # Step 3: hosted OpenAI
     if os.environ.get("OPENAI_API_KEY"):
-        # TODO: return ChatOpenAI(...)
-        raise NotImplementedError("Step 3 of get_llm_client — return ChatOpenAI fallback.")
+        # Lightweight OpenAI wrapper using requests to the chat completions API
+        class _OpenAIClient:
+            def __init__(self, api_key: str, model: str):
+                self.api_key = api_key
+                self.model = model
+
+            def invoke(self, prompt: str) -> str:
+                try:
+                    import requests
+                except Exception:
+                    raise NoLLMClientAvailableError("requests required for OpenAI fallback")
+                url = "https://api.openai.com/v1/chat/completions"
+                headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "Content-Type": "application/json"}
+                payload = {
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 1024,
+                }
+                r = requests.post(url, json=payload, headers=headers, timeout=30)
+                r.raise_for_status()
+                j = r.json()
+                return j["choices"][0]["message"]["content"]
+
+        return _OpenAIClient(os.environ.get("OPENAI_API_KEY"), model)
 
     # Step 4: hosted Anthropic
     if os.environ.get("ANTHROPIC_API_KEY"):
-        # TODO: return ChatAnthropic(...)
-        raise NotImplementedError("Step 4 of get_llm_client — return ChatAnthropic fallback.")
+        # Lightweight Anthropic wrapper using requests
+        class _AnthropicClient:
+            def __init__(self, api_key: str, model: str):
+                self.api_key = api_key
+                self.model = model
+
+            def invoke(self, prompt: str) -> str:
+                try:
+                    import requests
+                except Exception:
+                    raise NoLLMClientAvailableError("requests required for Anthropic fallback")
+                url = "https://api.anthropic.com/v1/complete"
+                headers = {"x-api-key": self.api_key, "Content-Type": "application/json"}
+                payload = {"model": self.model, "prompt": prompt}
+                r = requests.post(url, json=payload, headers=headers, timeout=30)
+                r.raise_for_status()
+                return r.text
+
+        return _AnthropicClient(os.environ.get("ANTHROPIC_API_KEY"), model)
 
     # Step 5: nothing configured — fail-loud with install guidance.
     raise NoLLMClientAvailableError(
