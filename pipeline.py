@@ -21,16 +21,24 @@ def answer(driver, question: str) -> list[dict]:
     detect_shape returns None — surface that to the caller; do not
     swallow it into an empty result list.
     """
-    # TODO (orchestrator):
     # 1. Call detect_shape(question). If it returns None, raise
     #    UnsupportedQueryError(question) — fail-loud is part of the
     #    contract, do NOT return [].
+    shape = detect_shape(question)
+    if shape is None:
+        raise UnsupportedQueryError(question)
+    
     # 2. Call extract_slots(question, shape) to fill the slot dict.
+    slots = extract_slots(question, shape)
+    
     # 3. Call compile_to_cypher(shape, slots) to get (cypher, params).
+    cypher, params = compile_to_cypher(shape, slots)
+    
     # 4. Open a session on `driver`, run `session.run(cypher, **params)`,
     #    and convert each row to a plain dict via row.data().
+    with driver.session() as session:
+        result = session.run(cypher, **params)
+        rows = [row.data() for row in result]
+    
     # 5. Return the list of dicts.
-    raise NotImplementedError(
-        "pipeline.answer is not yet implemented — see the Integration "
-        "Guide Pipeline Orchestration section."
-    )
+    return rows

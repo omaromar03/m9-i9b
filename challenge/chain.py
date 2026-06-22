@@ -12,9 +12,8 @@ section, and this docstring):
   row order matters only for the two ranked questions (#9, #12) where
   ORDER BY is in the canonical shape.
 - A Tier 3 answer that raises UnsupportedCypherError (allowlist rejection)
-  counts as incorrect for that question but is REPORTED SEPARATELY in the
-  autograder summary so learners can distinguish "LLM emitted unsafe Cypher"
-  from "LLM emitted safe-but-wrong Cypher".
+  counts as incorrect for that question but is REPORTED SEPARATELY in the autograder summary
+  so learners can distinguish "LLM emitted unsafe Cypher" from "LLM emitted safe-but-wrong Cypher".
 - Aggregation: report per-question correctness plus an overall accuracy
   (correct / 15). No partial credit on rows.
 """
@@ -47,11 +46,11 @@ def build_prompt(question: str) -> str:
       - Append each EXAMPLE_PAIRS entry as "Q: ...\\nCypher: ...".
       - End with "Q: {question}\\nCypher:" so the LLM continues with Cypher.
     """
-    # TODO: assemble the prompt string from SCHEMA_PREAMBLE + EXAMPLE_PAIRS + question.
-    raise NotImplementedError(
-        "build_prompt is not yet implemented — see the Integration Guide "
-        "Tier 3 prompt section."
-    )
+    parts: list[str] = [SCHEMA_PREAMBLE.strip(), "\n\n"]
+    for q, cypher, params in EXAMPLE_PAIRS:
+      parts.append(f"Q: {q}\nCypher: {cypher}\nParams: {params}\n\n")
+    parts.append(f"Q: {question}\nCypher:")
+    return "".join(parts)
 
 
 def run_chain(driver, llm_client, question: str) -> dict[str, Any]:
@@ -78,8 +77,87 @@ def run_chain(driver, llm_client, question: str) -> dict[str, Any]:
       5. If validation passed, run the Cypher via session.run(cypher,
          **params) and return the rows.
     """
-    # TODO: orchestrate prompt → LLM → parse → allowlist → execute.
-    raise NotImplementedError(
-        "run_chain is not yet implemented — see the Integration Guide "
-        "Tier 3 orchestration section."
-    )
+    prompt = build_prompt(question)
+
+    # Invoke the LLM client. The client is expected to implement `.invoke(prompt)`.
+    raw = None
+    try:
+      raw = llm_client.invoke(prompt)
+    except Exception as e:
+      # Surface LLM invocation errors as an empty response (not rejection)
+      return {
+        "question": question,
+        "cypher": None,
+        "params": {},
+        "rows": [],
+        "rejected": False,
+        "rejection_reason": str(e),
+      }
+
+    if not raw:
+      return {
+        "question": question,
+        "cypher": None,
+        "params": {},
+        "rows": [],
+        "rejected": False,
+        "rejection_reason": None,
+      }
+
+    text = str(raw).strip()
+
+    # Parse expected few-shot format: look for 'Cypher:' and 'Params:' markers.
+    cypher = None
+    params = {}
+    try:
+      if "Cypher:" in text:
+        after = text.split("Cypher:", 1)[1].strip()
+        if "Params:" in after:
+          ctext, ptext = after.split("Params:", 1)
+          cypher = ctext.strip()
+          import ast
+
+          try:
+            params = ast.literal_eval(ptext.strip())
+          except Exception:
+            # Try JSON
+            import json
+
+            try:
+              params = json.loads(ptext.strip())
+            except Exception:
+              params = {}
+        else:
+          cypher = after.strip()
+    except Exception:
+      cypher = text
+
+    # Run allowlist validation before executing
+    try:
+      if cypher is None:
+        raise ValueError("No Cypher emitted by LLM")
+      validate_query_shape(cypher)
+    except UnsupportedCypherError as e:
+      return {
+        "question": question,
+        "cypher": cypher,
+        "params": params,
+        "rows": [],
+        "rejected": True,
+        "rejection_reason": str(e),
+      }
+
+    # Execute the cypher
+    rows = []
+    with driver.session() as session:
+      result = session.run(cypher, **(params or {}))
+      rows = [r.data() for r in result]
+
+    return {
+      "question": question,
+      "cypher": cypher,
+      "params": params,
+      "rows": rows,
+      "rejected": False,
+      "rejection_reason": None,
+    }
